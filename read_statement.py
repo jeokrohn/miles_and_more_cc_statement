@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import logging
 import re
 import sys
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ from typing import Iterable, TextIO
 
 import pdfplumber  # type: ignore[import-untyped]
 
+
+log = logging.getLogger(__name__)
 
 DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
 GERMAN_AMOUNT_RE = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})*,\d{2}|[+-]?\d+,\d{2}")
@@ -96,6 +99,15 @@ class OpenTransaction:
         Returns:
             A Transaction with all description fragments joined and normalized.
         """
+        log.debug(
+            "Closing transaction: source_file=%s transaction_date=%s "
+            "posting_date=%s description_parts=%d amount_eur=%s",
+            self.source_file,
+            self.transaction_date,
+            self.posting_date,
+            len(self.description_parts),
+            self.amount_eur,
+        )
         return Transaction(
             source_file=self.source_file,
             transaction_date=self.transaction_date,
@@ -129,7 +141,9 @@ def parse_german_decimal(value: str) -> Decimal:
     Returns:
         Decimal value using a dot as the decimal separator.
     """
-    return Decimal(value.replace(".", "").replace(",", "."))
+    parsed = Decimal(value.replace(".", "").replace(",", "."))
+    log.debug("Parsed German decimal: raw=%s parsed=%s", value, parsed)
+    return parsed
 
 
 def format_decimal(value: Decimal) -> str:
@@ -222,6 +236,7 @@ def group_words_by_line(words: Iterable[PdfWord]) -> list[list[PdfWord]]:
     Returns:
         A list of lines, where each line is sorted from left to right.
     """
+    word_list = list(words)
     lines: list[list[PdfWord]] = []
     current_line: list[PdfWord] = []
     current_top: float | None = None
@@ -229,7 +244,7 @@ def group_words_by_line(words: Iterable[PdfWord]) -> list[list[PdfWord]]:
     # Sort top-to-bottom first so we can reconstruct the reader-visible order.
     # Words whose top coordinates differ by only a few points belong to the
     # same visual row despite tiny extraction differences.
-    for word in sorted(words, key=lambda item: (item.top, item.x0)):
+    for word in sorted(word_list, key=lambda item: (item.top, item.x0)):
         if current_top is None or abs(word.top - current_top) <= LINE_Y_TOLERANCE:
             current_line.append(word)
             if current_top is None:
@@ -244,6 +259,13 @@ def group_words_by_line(words: Iterable[PdfWord]) -> list[list[PdfWord]]:
     if current_line:
         lines.append(sorted(current_line, key=lambda item: item.x0))
 
+    log.debug(
+        "Grouped PDF words into visual lines: word_count=%d line_count=%d "
+        "y_tolerance=%s",
+        len(word_list),
+        len(lines),
+        LINE_Y_TOLERANCE,
+    )
     return lines
 
 
@@ -265,7 +287,16 @@ def extract_lines(page: object) -> list[list[PdfWord]]:
         keep_blank_chars=False,
     )
     words = [word for raw_word in raw_words if (word := clean_pdf_word(raw_word))]
-    return group_words_by_line(words)
+    lines = group_words_by_line(words)
+    log.debug(
+        "Extracted page words and lines: page_number=%s raw_words=%d "
+        "clean_words=%d lines=%d",
+        getattr(page, "page_number", "unknown"),
+        len(raw_words),
+        len(words),
+        len(lines),
+    )
+    return lines
 
 
 def line_text(line: list[PdfWord]) -> str:
@@ -307,10 +338,18 @@ def find_eur_amount(line: list[PdfWord]) -> PdfWord | None:
     """
     amount_words = [word for word in line if is_german_amount(word.text)]
     if not amount_words:
+        log.debug("No German amount found in line: %s", line_text(line))
         return None
     # The statement can contain other numeric-looking text in earlier columns;
     # the actual billed EUR amount is printed in the rightmost amount column.
-    return max(amount_words, key=lambda word: word.x1)
+    amount_word = max(amount_words, key=lambda word: word.x1)
+    log.debug(
+        "Selected EUR amount word: amount=%s candidate_count=%d line=%s",
+        amount_word.text,
+        len(amount_words),
+        line_text(line),
+    )
+    return amount_word
 
 
 def extract_description_fragment(line: list[PdfWord]) -> str:
@@ -331,7 +370,14 @@ def extract_description_fragment(line: list[PdfWord]) -> str:
         if DESCRIPTION_LEFT <= word.x0 < DESCRIPTION_RIGHT
         and not is_german_amount(word.text)
     ]
-    return normalize_text(" ".join(description_words))
+    description = normalize_text(" ".join(description_words))
+    if description:
+        log.debug(
+            "Extracted description fragment: description=%s line=%s",
+            description,
+            line_text(line),
+        )
+    return description
 
 
 def start_transaction(pdf_path: Path, line: list[PdfWord]) -> OpenTransaction:
@@ -356,6 +402,15 @@ def start_transaction(pdf_path: Path, line: list[PdfWord]) -> OpenTransaction:
     if not description:
         raise ValueError(f"Could not find description in row: {line_text(line)}")
 
+    log.debug(
+        "Starting transaction: source_file=%s transaction_date=%s "
+        "posting_date=%s description=%s amount_raw=%s",
+        pdf_path.name,
+        line[0].text,
+        line[1].text,
+        description,
+        amount_word.text,
+    )
     return OpenTransaction(
         source_file=pdf_path.name,
         transaction_date=line[0].text,
@@ -380,37 +435,91 @@ def extract_transactions(pdf_path: Path) -> list[Transaction]:
     """
     transactions: list[Transaction] = []
 
+    log.debug("Opening PDF for transaction extraction: path=%s", pdf_path)
     with pdfplumber.open(pdf_path) as pdf:
-        for page in pdf.pages:
+        log.debug("Opened PDF: path=%s page_count=%d", pdf_path, len(pdf.pages))
+        for page_index, page in enumerate(pdf.pages, start=1):
+            log.debug("Processing PDF page: path=%s page=%d", pdf_path, page_index)
             current: OpenTransaction | None = None
 
-            for line in extract_lines(page):
+            for line_index, line in enumerate(extract_lines(page), start=1):
                 text = line_text(line)
+                log.debug(
+                    "Processing visual line: path=%s page=%d line=%d word_count=%d",
+                    pdf_path,
+                    page_index,
+                    line_index,
+                    len(line),
+                )
 
                 # A new pair of leading dates marks a transaction start. If we
                 # were already collecting one, close it before starting the new
                 # row so transactions without a "Meilen" marker are still kept.
                 if is_transaction_start(line):
                     if current is not None:
-                        transactions.append(current.close())
+                        transaction = current.close()
+                        transactions.append(transaction)
+                        log.debug(
+                            "Closed transaction before next start row: "
+                            "path=%s page=%d line=%d transaction_count=%d "
+                            "description=%s amount_eur=%s",
+                            pdf_path,
+                            page_index,
+                            line_index,
+                            len(transactions),
+                            transaction.description,
+                            transaction.amount_eur,
+                        )
                     current = start_transaction(pdf_path, line)
                     continue
 
                 if current is None:
+                    log.debug(
+                        "Ignoring non-transaction line: path=%s page=%d line=%d",
+                        pdf_path,
+                        page_index,
+                        line_index,
+                    )
                     continue
 
                 # The "Meilen +..." row is printed immediately after each
                 # transaction and marks the end of that transaction's wrapped
                 # description area.
                 if text.startswith("Meilen"):
-                    transactions.append(current.close())
+                    transaction = current.close()
+                    transactions.append(transaction)
+                    log.debug(
+                        "Closed transaction at miles marker: path=%s page=%d "
+                        "line=%d transaction_count=%d marker=%s "
+                        "description=%s amount_eur=%s",
+                        pdf_path,
+                        page_index,
+                        line_index,
+                        len(transactions),
+                        text,
+                        transaction.description,
+                        transaction.amount_eur,
+                    )
                     current = None
                     continue
 
                 # "Saldo" marks the end of the transaction table on the final
                 # page. Close any open transaction before ignoring summary text.
                 if text.startswith("Saldo"):
-                    transactions.append(current.close())
+                    transaction = current.close()
+                    transactions.append(transaction)
+                    log.debug(
+                        "Closed transaction at statement saldo: path=%s page=%d "
+                        "line=%d transaction_count=%d saldo_line=%s "
+                        "description=%s amount_eur=%s",
+                        pdf_path,
+                        page_index,
+                        line_index,
+                        len(transactions),
+                        text,
+                        transaction.description,
+                        transaction.amount_eur,
+                    )
                     current = None
                     continue
 
@@ -419,12 +528,36 @@ def extract_transactions(pdf_path: Path) -> list[Transaction]:
                 description = extract_description_fragment(line)
                 if description:
                     current.description_parts.append(description)
+                    log.debug(
+                        "Appended transaction continuation: path=%s page=%d "
+                        "line=%d fragment=%s fragment_count=%d",
+                        pdf_path,
+                        page_index,
+                        line_index,
+                        description,
+                        len(current.description_parts),
+                    )
 
             # Be defensive: if a page ends in the middle of a transaction, keep
             # what we have rather than dropping the row.
             if current is not None:
-                transactions.append(current.close())
+                transaction = current.close()
+                transactions.append(transaction)
+                log.debug(
+                    "Closed transaction at page end: path=%s page=%d "
+                    "transaction_count=%d description=%s amount_eur=%s",
+                    pdf_path,
+                    page_index,
+                    len(transactions),
+                    transaction.description,
+                    transaction.amount_eur,
+                )
 
+    log.debug(
+        "Finished PDF transaction extraction: path=%s transaction_count=%d",
+        pdf_path,
+        len(transactions),
+    )
     return transactions
 
 
@@ -445,20 +578,33 @@ def collect_pdf_paths(inputs: list[Path]) -> list[Path]:
     """
     if not inputs:
         inputs = [Path.cwd()]
+        log.debug(
+            "No PDF inputs supplied; defaulting to current working directory: %s",
+            inputs[0],
+        )
 
     pdf_paths: list[Path] = []
     seen_paths: set[Path] = set()
 
     for input_path in inputs:
         path = input_path.expanduser()
+        log.debug("Resolving PDF input: raw=%s expanded=%s", input_path, path)
         # Directory inputs are treated as shallow batches of statements. This
         # intentionally does not recurse, so accidental archive folders do not
         # get swept into the export.
         if path.is_dir():
             candidates = sorted(path.glob("*.pdf"))
+            log.debug(
+                "Input is directory: path=%s candidate_count=%d candidates=%s",
+                path,
+                len(candidates),
+                [str(candidate) for candidate in candidates],
+            )
         elif path.is_file() and path.suffix.lower() == ".pdf":
             candidates = [path]
+            log.debug("Input is PDF file: path=%s", path)
         else:
+            log.debug("Input is not a PDF file or directory: path=%s", path)
             raise FileNotFoundError(f"No PDF file or directory found at {input_path}")
 
         for candidate in candidates:
@@ -468,10 +614,28 @@ def collect_pdf_paths(inputs: list[Path]) -> list[Path]:
             if resolved not in seen_paths:
                 pdf_paths.append(candidate)
                 seen_paths.add(resolved)
+                log.debug(
+                    "Added PDF candidate: candidate=%s resolved=%s total=%d",
+                    candidate,
+                    resolved,
+                    len(pdf_paths),
+                )
+            else:
+                log.debug(
+                    "Skipped duplicate PDF candidate: candidate=%s resolved=%s",
+                    candidate,
+                    resolved,
+                )
 
     if not pdf_paths:
+        log.debug("No PDF files found after resolving inputs: inputs=%s", inputs)
         raise FileNotFoundError("No PDF files found")
 
+    log.debug(
+        "Collected PDF paths: count=%d paths=%s",
+        len(pdf_paths),
+        [str(pdf_path) for pdf_path in pdf_paths],
+    )
     return pdf_paths
 
 
@@ -496,8 +660,11 @@ def transaction_to_row(
     }
 
     if include_source:
-        return {"source_file": transaction.source_file, **row}
+        row_with_source = {"source_file": transaction.source_file, **row}
+        log.debug("Serialized transaction row with source: row=%s", row_with_source)
+        return row_with_source
 
+    log.debug("Serialized transaction row: row=%s", row)
     return row
 
 
@@ -517,26 +684,68 @@ def write_transactions(
     if include_source:
         fieldnames.insert(0, "source_file")
 
+    log.debug(
+        "Preparing CSV export: transaction_count=%d output=%s include_source=%s "
+        "fieldnames=%s",
+        len(transactions),
+        output if output is not None else "stdout",
+        include_source,
+        fieldnames,
+    )
     output_file: TextIO
     close_output = False
 
     if output is None:
         output_file = sys.stdout
+        log.debug("Writing CSV export to stdout")
     else:
         # Allow nested output paths such as exports/all_transactions.csv.
         output.parent.mkdir(parents=True, exist_ok=True)
         output_file = output.open("w", newline="", encoding="utf-8")
         close_output = True
+        log.debug("Opened CSV output file: path=%s", output)
 
     try:
         writer = csv.DictWriter(output_file, fieldnames=fieldnames)
         writer.writeheader()
-        for transaction in transactions:
+        log.debug("Wrote CSV header: fieldnames=%s", fieldnames)
+        for row_number, transaction in enumerate(transactions, start=1):
             writer.writerow(transaction_to_row(transaction, include_source))
+            log.debug(
+                "Wrote CSV row: row_number=%d source_file=%s "
+                "transaction_date=%s posting_date=%s amount_eur=%s",
+                row_number,
+                transaction.source_file,
+                transaction.transaction_date,
+                transaction.posting_date,
+                transaction.amount_eur,
+            )
     finally:
         # Only close files this function opened. stdout belongs to the process.
         if close_output:
             output_file.close()
+            log.debug("Closed CSV output file: path=%s", output)
+
+
+def configure_logging(debug: bool) -> None:
+    """Configure script logging.
+
+    Args:
+        debug: When True, emit detailed DEBUG logs to standard error. When
+            False, keep logging quiet unless warnings or errors are emitted.
+    """
+    level = logging.DEBUG if debug else logging.WARNING
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    # pdfplumber uses pdfminer internally; at DEBUG level pdfminer emits a very
+    # large parser trace that obscures the transaction-focused logs from this
+    # script. Keep dependency logs quiet unless they report an actual warning.
+    logging.getLogger("pdfminer").setLevel(logging.WARNING)
+    logging.getLogger("pdfplumber").setLevel(logging.WARNING)
+    log.debug("Debug logging enabled")
 
 
 def parse_args() -> argparse.Namespace:
@@ -569,6 +778,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Add the source PDF filename as the first CSV column.",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable detailed DEBUG logging to stderr.",
+    )
     return parser.parse_args()
 
 
@@ -579,10 +793,19 @@ def main() -> int:
         Process exit code: 0 on success, 1 when extraction or writing fails.
     """
     args = parse_args()
+    configure_logging(args.debug)
+    log.debug(
+        "Parsed CLI arguments: pdfs=%s output=%s include_source=%s debug=%s",
+        args.pdfs,
+        args.output,
+        args.include_source,
+        args.debug,
+    )
 
     # A dash is a common CLI convention for "write to stdout"; internally None
     # is simpler because it distinguishes a stream destination from a file path.
     output = None if str(args.output) == "-" else args.output
+    log.debug("Resolved output target: output=%s", output if output else "stdout")
 
     try:
         pdf_paths = collect_pdf_paths(args.pdfs)
@@ -593,12 +816,25 @@ def main() -> int:
             for pdf_path in pdf_paths
             for transaction in extract_transactions(pdf_path)
         ]
+        log.debug(
+            "Collected all transactions: pdf_count=%d transaction_count=%d",
+            len(pdf_paths),
+            len(transactions),
+        )
         write_transactions(transactions, output, args.include_source)
     except Exception as exc:
+        log.debug("Extraction failed", exc_info=True)
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     target = "stdout" if output is None else str(output)
+    log.debug(
+        "Extraction completed successfully: pdf_count=%d transaction_count=%d "
+        "target=%s",
+        len(pdf_paths),
+        len(transactions),
+        target,
+    )
     print(
         f"Wrote {len(transactions)} transactions from {len(pdf_paths)} PDF(s) "
         f"to {target}",
