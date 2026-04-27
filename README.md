@@ -61,6 +61,11 @@ transaction_date,posting_date,description,amount_eur
 Amounts are exported in German number format, using `.` as the thousands
 separator and `,` as the decimal separator, for example `-2.520,80`.
 
+Foreign-currency transactions are exported with the EUR amount from the final
+statement amount column. If the statement includes an additional charge such as
+`AUSLANDSEINSATZENTGELT`, that charge is exported as a separate transaction
+with the same transaction date and posting date as the parent card transaction.
+
 Use `--include-source` to include the source PDF filename as the first column:
 
 ```bash

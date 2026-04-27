@@ -34,6 +34,10 @@ log = logging.getLogger(__name__)
 DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
 GERMAN_AMOUNT_RE = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})*,\d{2}|[+-]?\d+,\d{2}")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f]")
+ADDITIONAL_CHARGE_KEYWORDS = (
+    "AUSLANDSEINSATZENTGELT",
+    "AUSLANDSENTGELT",
+)
 
 # Column boundaries are measured in PDF points from the sample Miles & More
 # statement. The merchant/description column starts just after the two date
@@ -388,6 +392,67 @@ def extract_description_fragment(line: list[PdfWord]) -> str:
     return description
 
 
+def is_additional_charge_description(description: str) -> bool:
+    """Check whether a description is an additional fee row.
+
+    Args:
+        description: Description-column text extracted from a visual line.
+
+    Returns:
+        True when the description names an additional foreign-use charge,
+        otherwise False.
+    """
+    normalized = re.sub(r"[^A-Z]", "", description.upper())
+    return any(keyword in normalized for keyword in ADDITIONAL_CHARGE_KEYWORDS)
+
+
+def additional_charge_transaction(
+    current: OpenTransaction,
+    line: list[PdfWord],
+    description: str,
+) -> Transaction | None:
+    """Create a separate fee transaction from an additional-charge line.
+
+    Args:
+        current: Transaction whose dates and source file should be reused.
+        line: Visual line containing the additional charge.
+        description: Description-column text already extracted from the line.
+
+    Returns:
+        A separate Transaction for the fee when the line is an additional
+        charge, otherwise None.
+
+    Raises:
+        ValueError: If the line looks like an additional charge but does not
+            contain a EUR amount.
+    """
+    if not is_additional_charge_description(description):
+        return None
+
+    amount_word = find_eur_amount(line)
+    if amount_word is None:
+        raise ValueError(
+            f"Could not find EUR amount in additional charge row: {line_text(line)}"
+        )
+
+    log.debug(
+        "Creating additional charge transaction: source_file=%s "
+        "transaction_date=%s posting_date=%s description=%s amount_raw=%s",
+        current.source_file,
+        current.transaction_date,
+        current.posting_date,
+        description,
+        amount_word.text,
+    )
+    return Transaction(
+        source_file=current.source_file,
+        transaction_date=current.transaction_date,
+        posting_date=current.posting_date,
+        description=description,
+        amount_eur=parse_german_decimal(amount_word.text),
+    )
+
+
 def start_transaction(pdf_path: Path, line: list[PdfWord]) -> OpenTransaction:
     """Create an OpenTransaction from a detected transaction start line.
 
@@ -531,9 +596,40 @@ def extract_transactions(pdf_path: Path) -> list[Transaction]:
                     current = None
                     continue
 
+                # Additional fee rows, such as AUSLANDSEINSATZENTGELT, have no
+                # dates of their own. Emit them as standalone transactions
+                # using the currently open transaction's dates, then close the
+                # parent transaction because these fee rows replace the usual
+                # "Meilen" end marker.
+                description = extract_description_fragment(line)
+                additional_charge = additional_charge_transaction(
+                    current,
+                    line,
+                    description,
+                )
+                if additional_charge is not None:
+                    transaction = current.close()
+                    transactions.append(transaction)
+                    transactions.append(additional_charge)
+                    log.debug(
+                        "Closed transaction at additional charge row: path=%s "
+                        "page=%d line=%d transaction_count=%d description=%s "
+                        "amount_eur=%s additional_description=%s "
+                        "additional_amount_eur=%s",
+                        pdf_path,
+                        page_index,
+                        line_index,
+                        len(transactions),
+                        transaction.description,
+                        transaction.amount_eur,
+                        additional_charge.description,
+                        additional_charge.amount_eur,
+                    )
+                    current = None
+                    continue
+
                 # Any remaining text in the description column belongs to the
                 # currently open transaction, such as "3, WEITERSTADT, DEU".
-                description = extract_description_fragment(line)
                 if description:
                     current.description_parts.append(description)
                     log.debug(
