@@ -1,4 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "pdfplumber>=0.11.9",
+# ]
+# ///
 """Extract Miles & More credit card transactions from PDF statements.
 
 The statement PDFs are laid out like fixed-position forms rather than simple
