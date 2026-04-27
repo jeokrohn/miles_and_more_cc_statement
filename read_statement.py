@@ -153,15 +153,17 @@ def parse_german_decimal(value: str) -> Decimal:
 
 
 def format_decimal(value: Decimal) -> str:
-    """Format a Decimal amount for stable CSV output.
+    """Format a Decimal amount using German number separators.
 
     Args:
         value: Decimal amount to format.
 
     Returns:
-        String with exactly two decimal places.
+        String with "." as the thousands separator and "," as the decimal
+        separator, for example "-2.520,80".
     """
-    return format(value, ".2f")
+    english_format = format(value, ",.2f")
+    return english_format.replace(",", "_").replace(".", ",").replace("_", ".")
 
 
 def is_date(value: str) -> bool:
